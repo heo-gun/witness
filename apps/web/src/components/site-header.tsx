@@ -10,6 +10,7 @@ import { ko } from "@/lib/i18n/ko";
 import { Button, buttonVariants } from "./ui/button";
 import { useInbox } from "@/lib/inbox";
 import { inboxText } from "@/lib/i18n/inbox";
+import { logText } from "@/lib/i18n/log";
 
 function InboxLink({ userId, current }: { userId: string; current: boolean }) {
   const inbox = useInbox(userId);
@@ -63,6 +64,13 @@ export function SiteHeader() {
           aria-label={ko.auth.eyebrow}
           className="flex min-w-0 flex-wrap justify-end items-center gap-2 sm:gap-4"
         >
+          <Link
+            href="/log"
+            aria-current={pathname === "/log" ? "page" : undefined}
+            className="text-sm underline underline-offset-4"
+          >
+            {logText.title}
+          </Link>
           {session.isPending ? (
             <span role="status" className="text-xs text-muted-foreground">
               {ko.common.loading}

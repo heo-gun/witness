@@ -1,8 +1,6 @@
 import { leafHash, rootFromLeafHashes, verifyInclusion } from "@tlog/merkle";
 import {
-  API_PREFIX,
   bytesToHex,
-  canonicalBytes,
   canonicalize,
   hexToBytes,
   isLowercaseHex,
@@ -11,11 +9,17 @@ import {
   type LogEntryData,
   type RevokePayload,
   type SignaturePayload,
-  type SthPayload,
 } from "@tlog/shared";
 import type { PublicDocument } from "@/api/documents";
+import {
+  getInclusionProof,
+  getLatestSth,
+  listLogEntries,
+  type LogEntry,
+  type SignedTreeHead,
+} from "../../api/log.ts";
+import { utcTimestamp, verifySignature } from "./sth.ts";
 
-type Head = SthPayload & { signature: string };
 interface Evidence<P extends SignaturePayload> {
   payload: P;
   signature: string;
@@ -29,16 +33,8 @@ export interface VerifiedPublicDocument {
   revocation: Evidence<RevokePayload> | null;
 }
 export interface VerifiedPublicDocuments {
-  head: Head;
+  head: SignedTreeHead;
   documents: VerifiedPublicDocument[];
-}
-
-interface EntryRow {
-  leafIndex: number;
-  leafHash: string;
-  entryJson: string;
-  type: string;
-  documentId: string | null;
 }
 
 export class MissingTreeHeadError extends Error {
@@ -51,36 +47,6 @@ function requireEvidence(condition: unknown): asserts condition {
   if (!condition) throw new Error("Document verification failed");
 }
 
-async function readLog<T>(path: string, signal?: AbortSignal): Promise<T> {
-  const timeout = AbortSignal.timeout(15_000);
-  const response = await fetch(`${API_PREFIX}/log/${path}`, {
-    cache: "no-store",
-    credentials: "omit",
-    signal: signal ? AbortSignal.any([signal, timeout]) : timeout,
-  });
-  if (path === "sth" && response.status === 204) throw new MissingTreeHeadError();
-  requireEvidence(response.ok && response.status !== 204);
-  return (await response.json()) as T;
-}
-
-async function verifySignature(publicKey: string, payload: unknown, signature: string) {
-  const key = await crypto.subtle.importKey("raw", hexToBytes(publicKey, 32), "Ed25519", false, [
-    "verify",
-  ]);
-  requireEvidence(
-    await crypto.subtle.verify("Ed25519", key, hexToBytes(signature, 64), canonicalBytes(payload)),
-  );
-}
-
-function utcTimestamp(value: unknown): boolean {
-  return (
-    typeof value === "string" &&
-    /^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z$/.test(value) &&
-    Number.isFinite(Date.parse(value)) &&
-    new Date(value).toISOString().slice(0, 19) === value.slice(0, 19)
-  );
-}
-
 function hasText(value: unknown): value is string {
   return typeof value === "string" && value.trim().length > 0;
 }
@@ -89,22 +55,7 @@ function keyScope(entry: KeyRegisterEntry) {
   return JSON.stringify([entry.orgId, entry.userId, entry.purpose]);
 }
 
-async function readHead(signal?: AbortSignal) {
-  const pin = process.env.NEXT_PUBLIC_LOG_PUBLIC_KEY;
-  requireEvidence(isLowercaseHex(pin, 32));
-  const head = await readLog<Head>("sth", signal);
-  const { treeSize, timestamp, rootHash, signature } = head;
-  requireEvidence(
-    Number.isSafeInteger(treeSize) &&
-      treeSize > 0 &&
-      utcTimestamp(timestamp) &&
-      isLowercaseHex(rootHash, 32),
-  );
-  await verifySignature(pin, { treeSize, timestamp, rootHash }, signature);
-  return head;
-}
-
-function parseEntry(row: EntryRow) {
+function parseEntry(row: LogEntry) {
   const entry = JSON.parse(row.entryJson) as LogEntryData;
   requireEvidence(canonicalize(entry) === row.entryJson);
   if ("type" in entry) {
@@ -169,11 +120,13 @@ async function checkSigner(
   await verifySignature(key.publicKey, payload, signature);
 }
 
-async function inclusion(leafIndex: number, hash: Uint8Array, head: Head, signal?: AbortSignal) {
-  const proof = await readLog<{ leafIndex: number; treeSize: number; auditPath: string[] }>(
-    `proof/inclusion?leafIndex=${leafIndex}&treeSize=${head.treeSize}`,
-    signal,
-  );
+async function inclusion(
+  leafIndex: number,
+  hash: Uint8Array,
+  head: SignedTreeHead,
+  signal?: AbortSignal,
+) {
+  const proof = await getInclusionProof(leafIndex, head.treeSize, signal);
   requireEvidence(
     proof.leafIndex === leafIndex &&
       proof.treeSize === head.treeSize &&
@@ -200,7 +153,8 @@ export async function verifyPublicDocuments(
     candidates.map((document) => [document.id, document]),
   );
   requireEvidence(byId.size === candidates.length);
-  const head = await readHead(signal);
+  const head = await getLatestSth(signal);
+  if (!head) throw new MissingTreeHeadError();
   const hashes: Uint8Array[] = [];
   const keys = new Map<string, KeyRegisterEntry | null>();
   const activeScopes = new Set<string>();
@@ -211,10 +165,8 @@ export async function verifyPublicDocuments(
   // An inclusion proof alone cannot show that a later REVOKE or KEY_REVOKE was not withheld.
   for (let start = 0; start < head.treeSize; start += 100) {
     const end = Math.min(start + 99, head.treeSize - 1);
-    const rows = await readLog<EntryRow[]>(`entries?start=${start}&end=${end}`, signal);
-    requireEvidence(Array.isArray(rows) && rows.length === end - start + 1);
+    const rows = await listLogEntries(start, end, signal);
     for (const row of rows) {
-      requireEvidence(row.leafIndex === hashes.length && typeof row.entryJson === "string");
       const digest = leafHash(new TextEncoder().encode(row.entryJson));
       requireEvidence(bytesToHex(digest) === row.leafHash);
       hashes.push(digest);

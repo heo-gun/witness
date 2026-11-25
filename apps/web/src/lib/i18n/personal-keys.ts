@@ -25,5 +25,5 @@ export const personalKeys = {
   conflict: "이미 등록된 키입니다. 상태를 새로고침해 주세요.",
   copy: "전체 지문 복사",
   copied: "지문을 복사했습니다.",
-  manualCopy: "아래 지문을 선택해 복사하세요.",
+  manualCopy: "아래 값을 선택해 복사하세요.",
 } as const;
