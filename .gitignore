@@ -10,4 +10,5 @@ apps/api/src/generated/
 .DS_Store
 *.log
 .claude/
+/.AI/
 .tmp/
